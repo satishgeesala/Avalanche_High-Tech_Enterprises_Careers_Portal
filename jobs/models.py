@@ -66,6 +66,9 @@ class Payment(models.Model):
     job_credits = models.PositiveIntegerField()
     credits_awarded = models.BooleanField(default=False)
     razorpay_order_id = models.CharField(max_length=100, unique=True)
+    credits_consumed = models.PositiveIntegerField(default=0)
+    credits_revoked = models.PositiveIntegerField(default=0)
+    credit_tracking_enabled = models.BooleanField(default=False)
     razorpay_payment_id = models.CharField(
         max_length=100, unique=True, null=True, blank=True
     )
@@ -110,6 +113,7 @@ class JobCreditBalance(models.Model):
         related_name="job_credit_balance"
     )
     available_credits = models.PositiveIntegerField(default=0)
+    legacy_credits = models.PositiveIntegerField(default=0)
     updated_at = models.DateTimeField(auto_now=True)
 
     def __str__(self):

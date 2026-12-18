@@ -1,3 +1,4 @@
+
 import os
 import time
 import uuid
@@ -30,6 +31,10 @@ from .models import (
 )
 
 from .pricing import PRICING_PLANS, calculate_price
+from .credit_services import (
+    award_payment_credits,
+    refund_payment_credits,
+)
 from .payment_emails import schedule_payment_documents
 
 logger = logging.getLogger(__name__)
@@ -297,7 +302,8 @@ def create_razorpay_order(request):
             razorpay_order_id=order['id'],
             amount=order['amount'],
             currency=order['currency'],
-            status='created'
+            status='created',
+            credit_tracking_enabled=True,
         )
 
         return JsonResponse({
@@ -467,7 +473,9 @@ def verify_razorpay_payment(request):
             }
 
             payment_record.save()
-            if razorpay_status == 'captured':
+
+            if payment_record.status == 'captured':
+                award_payment_credits(payment_record.pk)
                 schedule_payment_documents(payment_record.pk)
 
         return JsonResponse({
@@ -488,7 +496,6 @@ def verify_razorpay_payment(request):
             {'error': 'Unable to verify payment. Please try again.'},
             status=500
         )
-
 
 
 @csrf_exempt
@@ -554,20 +561,19 @@ def razorpay_webhook(request):
             status=400
         )
 
+    payload_data = payload.get('payload', {})
+
     payment_entity = (
-        payload.get('payload', {})
-        .get('payment', {})
-        .get('entity', {})
+        payload_data.get('payment', {}).get('entity', {})
     )
 
     order_entity = (
-        payload.get('payload', {})
-        .get('order', {})
-        .get('entity', {})
+        payload_data.get('order', {}).get('entity', {})
     )
 
-    payment_id = payment_entity.get('id')
-    order_id = payment_entity.get('order_id') or order_entity.get('id')
+    refund_entity = (
+        payload_data.get('refund', {}).get('entity', {})
+    )
 
     try:
         with transaction.atomic():
@@ -578,110 +584,249 @@ def razorpay_webhook(request):
                 payload=payload
             )
 
-            if event_type in [
+            supported_events = [
                 'payment.captured',
                 'payment.failed',
                 'payment.refunded',
+                'refund.processed',
                 'order.paid'
-            ]:
-                if not order_id or not payment_id:
-                    raise ValueError('Missing payment or order ID.')
+            ]
 
-                payment_record = Payment.objects.select_for_update().get(
-                    razorpay_order_id=order_id
-                )
+            if event_type in supported_events:
 
-                if (
-                    payment_record.razorpay_payment_id
-                    and payment_record.razorpay_payment_id != payment_id
-                ):
-                    raise ValueError(
-                        'Payment ID does not match the existing record.'
+                # Handle refund.processed separately.
+                if event_type == 'refund.processed':
+
+                    refund_id = refund_entity.get('id')
+                    payment_id = refund_entity.get('payment_id')
+
+                    if not refund_id or not payment_id:
+                        raise ValueError(
+                            'Missing refund or payment ID.'
+                        )
+
+                    if refund_entity.get('status') != 'processed':
+                        raise ValueError(
+                            'Refund is not confirmed as processed.'
+                        )
+
+                    payment_record = Payment.objects.select_for_update().get(
+                        razorpay_payment_id=payment_id
                     )
 
-                if payment_entity.get('amount') != payment_record.amount:
-                    raise ValueError(
-                        'Payment amount does not match the order.'
-                    )
-
-                if payment_entity.get('currency') != payment_record.currency:
-                    raise ValueError(
-                        'Payment currency does not match the order.'
-                    )
-
-                if event_type == 'order.paid':
                     if (
-                        order_entity.get('status') != 'paid'
-                        or payment_entity.get('status') != 'captured'
+                        refund_entity.get('currency')
+                        and refund_entity.get('currency')
+                        != payment_record.currency
                     ):
                         raise ValueError(
-                            'Order or payment is not confirmed as paid.'
+                            'Refund currency does not match the payment.'
                         )
 
-                payment_record.razorpay_payment_id = payment_id
-
-                if event_type in ['payment.captured', 'order.paid']:
-
-                    # Never change a refunded payment back to captured.
-                    if payment_record.status != 'refunded':
-                        payment_record.status = 'captured'
-                        payment_record.failure_reason = ''
-
-                        # Award credits only once after payment confirmation.
-                        if not payment_record.credits_awarded:
-                            credit_balance, created = (
-                                JobCreditBalance.objects.get_or_create(
-                                    user=payment_record.user
-                                )
-                            )
-
-                            credit_balance = (
-                                JobCreditBalance.objects.select_for_update().get(
-                                    pk=credit_balance.pk
-                                )
-                            )
-
-                            credit_balance.available_credits += (
-                                payment_record.job_credits
-                            )
-
-                            credit_balance.save(update_fields=[
-                                'available_credits',
-                                'updated_at'
-                            ])
-
-                            payment_record.credits_awarded = True
-
-                elif event_type == 'payment.failed':
-
-                    # Never downgrade a captured or refunded payment.
-                    if payment_record.status not in [
-                        'captured',
-                        'refunded'
-                    ]:
-                        payment_record.status = 'failed'
-                        payment_record.failure_reason = (
-                            payment_entity.get('error_description')
-                            or payment_entity.get('error_reason')
-                            or 'Payment failed.'
+                    if (
+                        payment_entity.get('amount')
+                        != payment_record.amount
+                    ):
+                        raise ValueError(
+                            'Payment amount does not match the order.'
                         )
 
-                elif event_type == 'payment.refunded':
+                    if (
+                        payment_entity.get('currency')
+                        != payment_record.currency
+                    ):
+                        raise ValueError(
+                            'Payment currency does not match the order.'
+                        )
 
-                    if payment_record.status == 'captured':
+                    amount_refunded = payment_entity.get(
+                        'amount_refunded'
+                    )
+
+                    if amount_refunded is None:
+                        raise ValueError(
+                            'Missing cumulative refunded amount.'
+                        )
+
+                    if amount_refunded < 0:
+                        raise ValueError(
+                            'Invalid refunded amount.'
+                        )
+
+                    if amount_refunded > payment_record.amount:
+                        raise ValueError(
+                            'Refunded amount exceeds the original payment.'
+                        )
+
+                    refund_amount = refund_entity.get('amount')
+
+                    if refund_amount is None or refund_amount <= 0:
+                        raise ValueError(
+                            'Invalid individual refund amount.'
+                        )
+
+                    if refund_amount > payment_record.amount:
+                        raise ValueError(
+                            'Individual refund exceeds the original payment.'
+                        )
+
+                    if refund_amount > amount_refunded:
+                        raise ValueError(
+                            'Individual refund exceeds the cumulative refunded amount.'
+                        )
+
+                    # Revoke unused credits only after a full refund.
+                    if (
+                        amount_refunded >= payment_record.amount
+                        and payment_record.status == 'captured'
+                    ):
                         payment_record.status = 'refunded'
                         payment_record.failure_reason = ''
 
-                payment_record.payment_details = {
-                    'method': payment_entity.get('method', ''),
-                    'status': payment_entity.get('status', ''),
-                }
+                        payment_record.save(
+                            update_fields=[
+                                'status',
+                                'failure_reason',
+                                'updated_at'
+                            ]
+                        )
 
-                payment_record.save()
+                        refund_payment_credits(payment_record.pk)
 
-                if event_type in ['payment.captured', 'order.paid']:
-                    if payment_record.status == 'captured':
-                        schedule_payment_documents(payment_record.pk)
+                else:
+                    payment_id = payment_entity.get('id')
+                    order_id = (
+                        payment_entity.get('order_id')
+                        or order_entity.get('id')
+                    )
+
+                    if not order_id or not payment_id:
+                        raise ValueError(
+                            'Missing payment or order ID.'
+                        )
+
+                    payment_record = Payment.objects.select_for_update().get(
+                        razorpay_order_id=order_id
+                    )
+
+                    if (
+                        payment_record.razorpay_payment_id
+                        and payment_record.razorpay_payment_id != payment_id
+                    ):
+                        raise ValueError(
+                            'Payment ID does not match the existing record.'
+                        )
+
+                    if payment_entity.get('amount') != payment_record.amount:
+                        raise ValueError(
+                            'Payment amount does not match the order.'
+                        )
+
+                    if (
+                        payment_entity.get('currency')
+                        != payment_record.currency
+                    ):
+                        raise ValueError(
+                            'Payment currency does not match the order.'
+                        )
+
+                    if event_type == 'order.paid':
+                        if (
+                            order_entity.get('status') != 'paid'
+                            or payment_entity.get('status') != 'captured'
+                        ):
+                            raise ValueError(
+                                'Order or payment is not confirmed as paid.'
+                            )
+
+                    payment_record.razorpay_payment_id = payment_id
+
+                    if event_type in [
+                        'payment.captured',
+                        'order.paid'
+                    ]:
+
+                        if payment_record.status != 'refunded':
+                            payment_record.status = 'captured'
+                            payment_record.failure_reason = ''
+
+                            payment_record.save(
+                                update_fields=[
+                                    'status',
+                                    'failure_reason',
+                                    'updated_at'
+                                ]
+                            )
+
+                            award_payment_credits(payment_record.pk)
+                            payment_record.refresh_from_db()
+
+                    elif event_type == 'payment.failed':
+
+                        if payment_record.status not in [
+                            'captured',
+                            'refunded'
+                        ]:
+                            payment_record.status = 'failed'
+                            payment_record.failure_reason = (
+                                payment_entity.get('error_description')
+                                or payment_entity.get('error_reason')
+                                or 'Payment failed.'
+                            )
+
+                    elif event_type == 'payment.refunded':
+
+                        amount_refunded = payment_entity.get(
+                            'amount_refunded'
+                        )
+
+                        if amount_refunded is None:
+                            raise ValueError(
+                                'Missing cumulative refunded amount.'
+                            )
+
+                        if amount_refunded < 0:
+                            raise ValueError(
+                                'Invalid refunded amount.'
+                            )
+
+                        if amount_refunded > payment_record.amount:
+                            raise ValueError(
+                                'Refunded amount exceeds the original payment.'
+                            )
+
+                        if (
+                            amount_refunded >= payment_record.amount
+                            and payment_record.status == 'captured'
+                        ):
+                            payment_record.status = 'refunded'
+                            payment_record.failure_reason = ''
+
+                            payment_record.save(
+                                update_fields=[
+                                    'status',
+                                    'failure_reason',
+                                    'updated_at'
+                                ]
+                            )
+
+                            refund_payment_credits(payment_record.pk)
+
+                    payment_record.payment_details = {
+                        'method': payment_entity.get('method', ''),
+                        'status': payment_entity.get('status', ''),
+                    }
+
+                    payment_record.save()
+
+                    if event_type in [
+                        'payment.captured',
+                        'order.paid'
+                    ]:
+                        if payment_record.status == 'captured':
+                            schedule_payment_documents(
+                                payment_record.pk
+                            )
 
             webhook_event.processed = True
             webhook_event.save(update_fields=['processed'])
@@ -693,21 +838,28 @@ def razorpay_webhook(request):
         })
 
     except Payment.DoesNotExist:
-        logger.warning("Webhook received for an unknown payment order.")
+        logger.warning(
+            "Webhook received for an unknown payment or refund."
+        )
         return JsonResponse(
-            {'error': 'Payment order not found.'},
+            {'error': 'Payment record not found.'},
             status=404
         )
 
     except ValueError as error:
-        logger.warning("Invalid Razorpay webhook event: %s", error)
+        logger.warning(
+            "Invalid Razorpay webhook event: %s",
+            error
+        )
         return JsonResponse(
             {'error': 'Webhook payment details are invalid.'},
             status=400
         )
 
     except Exception:
-        logger.exception("Razorpay webhook processing failed")
+        logger.exception(
+            "Razorpay webhook processing failed"
+        )
         return JsonResponse(
             {'error': 'Unable to process webhook.'},
             status=500

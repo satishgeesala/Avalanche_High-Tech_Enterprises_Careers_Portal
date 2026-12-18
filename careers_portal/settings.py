@@ -24,6 +24,7 @@ if ENV_FILE.exists():
 else:
     config = Config(RepositoryEnv('/dev/null'))
 
+
 # Security settings
 SECRET_KEY = config('SECRET_KEY')
 
@@ -202,29 +203,16 @@ RAZORPAY_WEBHOOK_SECRET = config(
 )
 
 
-# Gmail SMTP configuration
-# Email configuration
+# Gmail API email configuration
+# Local: reads OAuth credentials from token.json
+# Render: reads OAuth credentials from GMAIL_TOKEN_JSON
+EMAIL_BACKEND = 'jobs.gmail_backend.GmailAPIEmailBackend'
 
-if os.getenv('RENDER'):
-    EMAIL_BACKEND = 'jobs.gmail_backend.GmailAPIEmailBackend'
-    DEFAULT_FROM_EMAIL = config(
-        'DEFAULT_FROM_EMAIL',
-        default='satish25geesala@gmail.com'
-    )
-else:
-    # Local development: Gmail SMTP
-    EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
-    EMAIL_HOST = 'smtp.gmail.com'
-    EMAIL_PORT = 587
-    EMAIL_USE_TLS = True
+DEFAULT_FROM_EMAIL = config(
+    'DEFAULT_FROM_EMAIL',
+    default='satish25geesala@gmail.com'
+)
 
-    EMAIL_HOST_USER = config('EMAIL_HOST_USER', default='')
-    EMAIL_HOST_PASSWORD = config('EMAIL_HOST_PASSWORD', default='')
-
-    DEFAULT_FROM_EMAIL = config(
-        'DEFAULT_FROM_EMAIL',
-        default=EMAIL_HOST_USER
-    )
 
 LOGIN_URL = '/accounts/login/'
 LOGIN_REDIRECT_URL = '/payment/'

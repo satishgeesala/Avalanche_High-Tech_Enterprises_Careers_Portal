@@ -125,6 +125,10 @@
 
         <p id="payment-message"></p>
 
+        <form id="csrf-form" hidden>
+            {% csrf_token %}
+        </form>
+
     </main>
 
     <script>

@@ -1,15 +1,27 @@
 
-
 import json
 import re
-from datetime import timedelta
+import razorpay
 
+from datetime import timedelta
+from decimal import Decimal
+from unittest.mock import patch
+
+from django.contrib.auth import get_user_model
 from django.core.management import call_command
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from jobs.models import Job
+from jobs.models import (
+    Job,
+    Payment,
+    WebhookEvent,
+    JobCreditBalance,
+)
+from jobs.payment_documents import generate_pdf
+from jobs.pricing import PRICING_PLANS, calculate_price
+from jobs.credit_services import consume_job_credits, refund_payment_credits
 
 
 class JobSEOTests(TestCase):
@@ -105,12 +117,6 @@ class JobSEOTests(TestCase):
         self.assertTrue(self.job.is_active)
 
 
-from unittest.mock import patch
-from django.contrib.auth import get_user_model
-from django.test import override_settings
-from jobs.models import Payment, WebhookEvent, JobCreditBalance
-
-
 @override_settings(RAZORPAY_WEBHOOK_SECRET='test_webhook_secret')
 class PaymentWebhookTests(TestCase):
 
@@ -134,8 +140,9 @@ class PaymentWebhookTests(TestCase):
 
         self.url = reverse('razorpay_webhook')
 
-
-    def send_webhook(self, event_type, event_id, status, amount=None, **extra):
+    def send_webhook(
+        self, event_type, event_id, status, amount=None, **extra
+    ):
         payment_entity = {
             'id': 'pay_test_123',
             'order_id': self.payment.razorpay_order_id,
@@ -163,9 +170,7 @@ class PaymentWebhookTests(TestCase):
                 }
             }
 
-        with patch(
-            'jobs.views.razorpay.Client'
-        ) as mock_client:
+        with patch('jobs.views.razorpay.Client') as mock_client:
             mock_client.return_value.utility.verify_webhook_signature.return_value = None
 
             response = self.client.post(
@@ -178,6 +183,48 @@ class PaymentWebhookTests(TestCase):
 
         return response
 
+    def send_refund_webhook(
+        self, event_id, amount_refunded, cumulative_refunded=None
+    ):
+        payload = {
+            'event': 'refund.processed',
+            'payload': {
+                'refund': {
+                    'entity': {
+                        'id': 'rfnd_test_123',
+                        'payment_id': 'pay_test_123',
+                        'amount': amount_refunded,
+                        'currency': self.payment.currency,
+                        'status': 'processed',
+                    }
+                },
+                'payment': {
+                    'entity': {
+                        'id': 'pay_test_123',
+                        'order_id': self.payment.razorpay_order_id,
+                        'amount': self.payment.amount,
+                        'amount_refunded': (
+                            amount_refunded
+                            if cumulative_refunded is None
+                            else cumulative_refunded
+                        ),
+                        'currency': self.payment.currency,
+                        'status': 'captured',
+                    }
+                }
+            }
+        }
+
+        with patch('jobs.views.razorpay.Client') as mock_client:
+            mock_client.return_value.utility.verify_webhook_signature.return_value = None
+
+            return self.client.post(
+                self.url,
+                data=json.dumps(payload),
+                content_type='application/json',
+                HTTP_X_RAZORPAY_SIGNATURE='test_signature',
+                HTTP_X_RAZORPAY_EVENT_ID=event_id
+            )
 
     def test_failed_payment_is_recorded_without_credits(self):
         response = self.send_webhook(
@@ -205,13 +252,164 @@ class PaymentWebhookTests(TestCase):
         response = self.send_webhook(
             'payment.refunded',
             'event_refunded_1',
-            'refunded'
+            'refunded',
+            amount_refunded=self.payment.amount
         )
 
         self.assertEqual(response.status_code, 200)
 
         self.payment.refresh_from_db()
         self.assertEqual(self.payment.status, 'refunded')
+
+    def test_refund_processed_full_refund(self):
+        self.payment.status = 'captured'
+        self.payment.razorpay_payment_id = 'pay_test_123'
+        self.payment.credits_awarded = True
+        self.payment.save()
+
+        response = self.send_refund_webhook(
+            'event_refund_processed_full',
+            self.payment.amount
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, 'refunded')
+
+
+    def test_refund_processed_revokes_unused_credits(self):
+        self.payment.status = 'captured'
+        self.payment.razorpay_payment_id = 'pay_test_123'
+        self.payment.credits_awarded = True
+        self.payment.credit_tracking_enabled = True
+        self.payment.save()
+
+        JobCreditBalance.objects.create(
+            user=self.user,
+            available_credits=1,
+            legacy_credits=0
+        )
+
+        response = self.send_refund_webhook(
+            'event_refund_revoke_credits',
+            self.payment.amount
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, 'refunded')
+        self.assertEqual(self.payment.credits_revoked, 1)
+
+        balance = JobCreditBalance.objects.get(user=self.user)
+        self.assertEqual(balance.available_credits, 0)
+
+
+    def test_refund_processed_preserves_consumed_credits(self):
+        self.payment.status = 'captured'
+        self.payment.razorpay_payment_id = 'pay_test_123'
+        self.payment.credits_awarded = True
+        self.payment.credit_tracking_enabled = True
+        self.payment.credits_consumed = 0
+        self.payment.save()
+
+        JobCreditBalance.objects.create(
+            user=self.user,
+            available_credits=1,
+            legacy_credits=0
+        )
+
+        # Simulate the credit having already been consumed.
+        self.payment.credits_consumed = 1
+        self.payment.save(update_fields=['credits_consumed'])
+
+        balance = JobCreditBalance.objects.get(user=self.user)
+        balance.available_credits = 0
+        balance.save(update_fields=['available_credits'])
+
+        response = self.send_refund_webhook(
+            'event_refund_consumed_credit',
+            self.payment.amount
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, 'refunded')
+        self.assertEqual(self.payment.credits_consumed, 1)
+        self.assertEqual(self.payment.credits_revoked, 0)
+
+        balance.refresh_from_db()
+        self.assertEqual(balance.available_credits, 0)
+
+    def test_duplicate_refund_processed_event_does_not_revoke_twice(self):
+        self.payment.status = 'captured'
+        self.payment.razorpay_payment_id = 'pay_test_123'
+        self.payment.credits_awarded = True
+        self.payment.credit_tracking_enabled = True
+        self.payment.save()
+
+        JobCreditBalance.objects.create(
+            user=self.user,
+            available_credits=1,
+            legacy_credits=0
+        )
+
+        response1 = self.send_refund_webhook(
+            'event_refund_duplicate',
+            self.payment.amount
+        )
+
+        response2 = self.send_refund_webhook(
+            'event_refund_duplicate',
+            self.payment.amount
+        )
+
+        self.assertEqual(response1.status_code, 200)
+        self.assertEqual(response2.status_code, 200)
+
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.credits_revoked, 1)
+
+        balance = JobCreditBalance.objects.get(user=self.user)
+        self.assertEqual(balance.available_credits, 0)
+
+    def test_refund_processed_partial_refund(self):
+        self.payment.status = 'captured'
+        self.payment.razorpay_payment_id = 'pay_test_123'
+        self.payment.credits_awarded = True
+        self.payment.save()
+
+        partial_refund_amount = self.payment.amount // 2
+
+        response = self.send_refund_webhook(
+            'event_refund_processed_partial',
+            partial_refund_amount
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, 'captured')
+
+    def test_refund_amount_exceeds_cumulative_amount_is_rejected(self):
+        self.payment.status = 'captured'
+        self.payment.razorpay_payment_id = 'pay_test_123'
+        self.payment.credits_awarded = True
+        self.payment.save()
+
+        response = self.send_refund_webhook(
+            'event_refund_invalid_cumulative',
+            self.payment.amount // 2,
+            cumulative_refunded=self.payment.amount // 4
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, 'captured')
+        self.assertEqual(self.payment.credits_revoked, 0)
 
     def test_late_captured_event_does_not_reverse_refund(self):
         self.payment.status = 'refunded'
@@ -348,6 +546,52 @@ class PaymentWebhookTests(TestCase):
             JobCreditBalance.objects.filter(user=self.user).exists()
         )
 
+    @patch('jobs.views.razorpay.Client')
+    def test_invalid_webhook_signature_is_rejected(self, mock_client):
+        mock_client.return_value.utility.verify_webhook_signature.side_effect = (
+            razorpay.errors.SignatureVerificationError(
+                'Invalid signature'
+            )
+        )
+
+        payload = {
+            'event': 'payment.captured',
+            'payload': {
+                'payment': {
+                    'entity': {
+                        'id': 'pay_test_123',
+                        'order_id': self.payment.razorpay_order_id,
+                        'amount': self.payment.amount,
+                        'currency': 'INR',
+                        'status': 'captured',
+                    }
+                }
+            }
+        }
+
+        response = self.client.post(
+            self.url,
+            data=json.dumps(payload),
+            content_type='application/json',
+            HTTP_X_RAZORPAY_SIGNATURE='invalid_signature',
+            HTTP_X_RAZORPAY_EVENT_ID='event_invalid_signature_1'
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, 'created')
+        self.assertFalse(self.payment.credits_awarded)
+
+        self.assertFalse(
+            JobCreditBalance.objects.filter(user=self.user).exists()
+        )
+
+        self.assertFalse(
+            WebhookEvent.objects.filter(
+                event_id='event_invalid_signature_1'
+            ).exists()
+        )
 
     @patch('jobs.views.schedule_payment_documents')
     def test_successful_payment_awards_credits_only_once(self, mock_documents):
@@ -367,7 +611,6 @@ class PaymentWebhookTests(TestCase):
         self.assertEqual(second_response.status_code, 200)
 
         self.payment.refresh_from_db()
-
         self.assertEqual(self.payment.status, 'captured')
         self.assertTrue(self.payment.credits_awarded)
 
@@ -375,3 +618,231 @@ class PaymentWebhookTests(TestCase):
         self.assertEqual(balance.available_credits, 1)
 
         mock_documents.assert_called_once()
+
+
+class PricingTests(TestCase):
+
+    def test_basic_plan_pricing(self):
+        result = calculate_price("basic")
+
+        self.assertEqual(result["base_price"], Decimal("499.00"))
+        self.assertEqual(result["job_credits"], 1)
+        self.assertEqual(result["gst_amount"], Decimal("89.82"))
+        self.assertEqual(result["total_price"], Decimal("588.82"))
+
+    def test_standard_plan_pricing(self):
+        result = calculate_price("standard")
+
+        self.assertEqual(result["base_price"], Decimal("1999.00"))
+        self.assertEqual(result["job_credits"], 5)
+        self.assertEqual(result["gst_amount"], Decimal("359.82"))
+        self.assertEqual(result["total_price"], Decimal("2358.82"))
+
+    def test_premium_plan_pricing(self):
+        result = calculate_price("premium")
+
+        self.assertEqual(result["base_price"], Decimal("3499.00"))
+        self.assertEqual(result["job_credits"], 10)
+        self.assertEqual(result["gst_amount"], Decimal("629.82"))
+        self.assertEqual(result["total_price"], Decimal("4128.82"))
+
+    def test_invalid_plan_is_rejected(self):
+        with self.assertRaises(ValueError):
+            calculate_price("invalid")
+
+    def test_all_plans_have_valid_pricing(self):
+        for plan_id in PRICING_PLANS:
+            with self.subTest(plan=plan_id):
+                result = calculate_price(plan_id)
+
+                self.assertEqual(
+                    result["total_price"],
+                    result["base_price"] + result["gst_amount"]
+                )
+                self.assertGreater(result["job_credits"], 0)
+
+
+class PaymentDocumentTests(TestCase):
+
+    def setUp(self):
+        User = get_user_model()
+
+        self.user = User.objects.create_user(
+            username="invoice_tester",
+            email="invoice@example.com",
+            password="test-password-123"
+        )
+
+        self.payment = Payment.objects.create(
+            user=self.user,
+            plan_id="basic",
+            plan_name="Basic",
+            job_credits=1,
+            razorpay_order_id="order_invoice_test",
+            razorpay_payment_id="pay_invoice_test",
+            amount=58882,
+            currency="INR",
+            status="captured",
+            credits_awarded=True,
+        )
+
+    def test_invoice_pdf_is_generated(self):
+        pdf = generate_pdf(self.payment, "invoice")
+        content = pdf.read()
+
+        self.assertTrue(content.startswith(b"%PDF"))
+        self.assertGreater(len(content), 0)
+
+    def test_receipt_pdf_is_generated(self):
+        pdf = generate_pdf(self.payment, "receipt")
+        content = pdf.read()
+
+        self.assertTrue(content.startswith(b"%PDF"))
+        self.assertGreater(len(content), 0)
+
+    def test_documents_reject_uncaptured_payment(self):
+        self.payment.status = "created"
+
+        with self.assertRaises(ValueError):
+            generate_pdf(self.payment, "invoice")
+
+    def test_invalid_document_type_is_rejected(self):
+        with self.assertRaises(ValueError):
+            generate_pdf(self.payment, "invalid")
+
+
+class CreditRefundTests(TestCase):
+
+    def setUp(self):
+        User = get_user_model()
+
+        self.user = User.objects.create_user(
+            username="credit_tester",
+            email="credit@example.com",
+            password="test-password-123"
+        )
+
+        self.balance = JobCreditBalance.objects.create(
+            user=self.user,
+            available_credits=0,
+            legacy_credits=0,
+        )
+
+    def create_tracked_payment(self, credits=5):
+        payment = Payment.objects.create(
+            user=self.user,
+            plan_id="standard",
+            plan_name="Standard",
+            job_credits=credits,
+            razorpay_order_id=f"order_credit_test_{credits}",
+            amount=235882,
+            currency="INR",
+            status="captured",
+            credits_awarded=True,
+            credit_tracking_enabled=True,
+        )
+
+        self.balance.available_credits += credits
+        self.balance.save(update_fields=["available_credits"])
+
+        return payment
+
+    def test_consume_legacy_credits_first(self):
+        self.balance.available_credits = 3
+        self.balance.legacy_credits = 3
+        self.balance.save()
+
+        payment = self.create_tracked_payment(credits=5)
+
+        consume_job_credits(self.user, 2)
+
+        self.balance.refresh_from_db()
+        payment.refresh_from_db()
+
+        self.assertEqual(self.balance.available_credits, 6)
+        self.assertEqual(self.balance.legacy_credits, 1)
+        self.assertEqual(payment.credits_consumed, 0)
+
+    def test_partial_consumption_refunds_only_unused_credits(self):
+        payment = self.create_tracked_payment(credits=5)
+
+        consume_job_credits(self.user, 2)
+
+        payment.status = "refunded"
+        payment.save(update_fields=["status", "updated_at"])
+
+        revoked = refund_payment_credits(payment.pk)
+
+        self.balance.refresh_from_db()
+        payment.refresh_from_db()
+
+        self.assertEqual(revoked, 3)
+        self.assertEqual(self.balance.available_credits, 0)
+        self.assertEqual(payment.credits_consumed, 2)
+        self.assertEqual(payment.credits_revoked, 3)
+
+    def test_fully_consumed_credits_are_not_revoked(self):
+        payment = self.create_tracked_payment(credits=5)
+
+        consume_job_credits(self.user, 5)
+
+        payment.status = "refunded"
+        payment.save(update_fields=["status", "updated_at"])
+
+        revoked = refund_payment_credits(payment.pk)
+
+        self.balance.refresh_from_db()
+        payment.refresh_from_db()
+
+        self.assertEqual(revoked, 0)
+        self.assertEqual(self.balance.available_credits, 0)
+        self.assertEqual(payment.credits_revoked, 0)
+
+    def test_duplicate_refund_does_not_revoke_twice(self):
+        payment = self.create_tracked_payment(credits=5)
+
+        payment.status = "refunded"
+        payment.save(update_fields=["status", "updated_at"])
+
+        first_refund = refund_payment_credits(payment.pk)
+        second_refund = refund_payment_credits(payment.pk)
+
+        self.balance.refresh_from_db()
+        payment.refresh_from_db()
+
+        self.assertEqual(first_refund, 5)
+        self.assertEqual(second_refund, 0)
+        self.assertEqual(self.balance.available_credits, 0)
+        self.assertEqual(payment.credits_revoked, 5)
+
+    def test_legacy_payment_credits_are_not_revoked(self):
+        legacy_payment = Payment.objects.create(
+            user=self.user,
+            plan_id="basic",
+            plan_name="Basic",
+            job_credits=1,
+            razorpay_order_id="order_legacy_refund_test",
+            amount=58882,
+            currency="INR",
+            status="refunded",
+            credits_awarded=True,
+            credit_tracking_enabled=False,
+        )
+
+        self.balance.available_credits = 1
+        self.balance.legacy_credits = 1
+        self.balance.save()
+
+        revoked = refund_payment_credits(legacy_payment.pk)
+
+        self.balance.refresh_from_db()
+
+        self.assertEqual(revoked, 0)
+        self.assertEqual(self.balance.available_credits, 1)
+        self.assertEqual(self.balance.legacy_credits, 1)
+
+    def test_insufficient_credits_are_rejected(self):
+        from django.core.exceptions import ValidationError
+
+        with self.assertRaises(ValidationError):
+            consume_job_credits(self.user, 1)
